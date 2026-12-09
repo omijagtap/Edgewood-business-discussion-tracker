@@ -9,8 +9,10 @@ Nested Threaded Replies Support, Multi-Tab Output, and Google Sheets Sync.
 import os
 import sys
 import re
+import time
 import requests
-from datetime import datetime
+from requests.adapters import HTTPAdapter
+from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import sheets_helper
 
@@ -38,7 +40,35 @@ HEADERS = {
 
 SESSION = requests.Session()
 SESSION.headers.update(HEADERS)
+_ADAPTER = HTTPAdapter(pool_connections=20, pool_maxsize=20)
+SESSION.mount("https://", _ADAPTER)
+SESSION.mount("http://", _ADAPTER)
 SCRIPT_DIR   = os.path.dirname(os.path.abspath(__file__))
+
+
+def _canvas_get(url, params=None, timeout=25, retries=2):
+    """Execute a Canvas GET request with retry handling for transient 429/5xx/network errors."""
+    last_err = None
+    for attempt in range(retries + 1):
+        try:
+            r = SESSION.get(url, params=params, timeout=timeout)
+            if r.status_code == 429 and attempt < retries:
+                retry_after = float(r.headers.get("Retry-After", 1.5) or 1.5)
+                time.sleep(min(retry_after, 5.0))
+                continue
+            if r.status_code >= 500 and attempt < retries:
+                time.sleep(0.8 * (attempt + 1))
+                continue
+            return r
+        except requests.exceptions.RequestException as e:
+            last_err = e
+            if attempt < retries:
+                time.sleep(0.8 * (attempt + 1))
+                continue
+            raise
+    if last_err:
+        raise last_err
+    return None
 
 
 def extract_all_replies(replies_list):
@@ -80,26 +110,34 @@ def check_connection():
 
 
 def find_course(sis_id):
-    """Find course by SIS ID using targeted API search."""
+    """Find course by SIS ID using targeted API search and dash/space variations."""
+    target_clean = str(sis_id).strip()
+    variations = [target_clean]
+    if " " in target_clean:
+        variations.append(target_clean.replace(" ", "-"))
+    if "--" in target_clean:
+        variations.append(target_clean.replace("--", "-"))
+
     # 1. Direct sis_course_id lookup
-    url = f"{API_URL}/courses/sis_course_id:{sis_id}"
-    try:
-        r = SESSION.get(url, timeout=15)
-        if r.status_code == 200:
-            return r.json()
-    except requests.exceptions.RequestException:
-        pass
+    for var in variations:
+        url = f"{API_URL}/courses/sis_course_id:{var}"
+        try:
+            r = _canvas_get(url, timeout=15)
+            if r is not None and r.status_code == 200:
+                return r.json()
+        except requests.exceptions.RequestException:
+            pass
 
     # 2. Search query fallback
     url = f"{API_URL}/accounts/self/courses"
-    params = {"search_term": sis_id, "per_page": 20}
+    params = {"search_term": target_clean, "per_page": 50}
     try:
-        r = SESSION.get(url, params=params, timeout=15)
-        if r.status_code == 200:
+        r = _canvas_get(url, params=params, timeout=15)
+        if r is not None and r.status_code == 200:
             for c in r.json():
-                if (c.get("sis_course_id") or "").strip().lower() == sis_id.strip().lower():
+                if (c.get("sis_course_id") or "").strip().lower() == target_clean.lower():
                     return c
-                if sis_id.strip().lower() in (c.get("course_code") or "").strip().lower():
+                if target_clean.lower() in (c.get("course_code") or "").strip().lower():
                     return c
     except requests.exceptions.RequestException:
         pass
@@ -107,42 +145,69 @@ def find_course(sis_id):
     return None
 
 
-def get_course_users_with_emails(course_id):
+def get_course_directory(course_id):
     """
-    [PERF] Single API call with include[]=email that extracts BOTH:
-      1. user_map  : {user_id: {"name": ..., "email": ...}}
-      2. staff_ids : set of user_ids with Teacher/TA/Facilitator enrollment
-    Saves one full paginated API traversal per course!
+    Single paginated API pass extracting:
+      1. user_map        : {user_id: {"name", "email", "student_id"}}
+      2. staff_ids       : set of user_ids with Teacher/TA/Designer enrollment
+      3. active_students : {user_id: {"name", "email", "student_id"}} for active StudentEnrollment only
+      4. canvas_ta_names : sorted list of unique active TaEnrollment display names
     """
-    user_map  = {}
+    user_map = {}
     staff_ids = set()
+    active_students = {}
+    canvas_ta_set = set()
     staff_types = {"TaEnrollment", "TeacherEnrollment", "DesignerEnrollment"}
 
-    url    = f"{API_URL}/courses/{course_id}/users"
-    params = {"per_page": 100, "include[]": ["email", "enrollments"]}
+    url = f"{API_URL}/courses/{course_id}/users"
+    params = {
+        "per_page": 100,
+        "include[]": ["email", "sis_user_id", "enrollments"],
+        "enrollment_state[]": ["active", "invited", "completed", "inactive", "concluded"]
+    }
 
     while url:
         try:
-            r = SESSION.get(url, params=params, timeout=20)
-            if r.status_code != 200:
+            r = _canvas_get(url, params=params, timeout=25)
+            if r is None or r.status_code != 200:
                 break
             for u in r.json():
-                uid   = u["id"]
-                name  = u.get("name") or u.get("sortable_name") or f"User#{uid}"
+                uid = u["id"]
+                name = u.get("name") or u.get("sortable_name") or f"User#{uid}"
                 email = (u.get("email") or u.get("login_id") or "").strip().lower()
+                student_id = u.get("sis_user_id") or "N/A"
                 user_map[uid] = {
-                    "name"      : name,
-                    "email"     : email,
-                    "student_id": u.get("sis_user_id") or "N/A"
+                    "name": name,
+                    "email": email,
+                    "student_id": student_id
                 }
 
-                # Check enrollments directly from the user record
-                for e in u.get("enrollments", []):
-                    if e.get("role") in staff_types or e.get("type") in staff_types:
-                        staff_ids.add(uid)
-                        break
+                is_staff = False
+                is_active_student = False
+                is_active_ta = False
 
-            # Handle pagination
+                for e in u.get("enrollments", []):
+                    e_role = e.get("role")
+                    e_type = e.get("type")
+                    e_state = (e.get("enrollment_state") or "").lower()
+                    if e_role in staff_types or e_type in staff_types:
+                        is_staff = True
+                        if (e_type == "TaEnrollment" or e_role == "TaEnrollment") and e_state == "active":
+                            is_active_ta = True
+                    if (e_type == "StudentEnrollment" or e_role == "StudentEnrollment") and e_state == "active":
+                        is_active_student = True
+
+                if is_staff:
+                    staff_ids.add(uid)
+                if is_active_ta and name.strip().lower() != "test student":
+                    canvas_ta_set.add(name.strip())
+                if is_active_student and not is_staff and name.strip().lower() != "test student":
+                    active_students[uid] = {
+                        "name": name,
+                        "email": email,
+                        "student_id": student_id
+                    }
+
             url = None
             params = {}
             if "next" in r.links:
@@ -150,6 +215,12 @@ def get_course_users_with_emails(course_id):
         except requests.exceptions.RequestException:
             break
 
+    return user_map, staff_ids, active_students, sorted(canvas_ta_set)
+
+
+def get_course_users_with_emails(course_id):
+    """Backward-compatible wrapper returning (user_map, staff_ids)."""
+    user_map, staff_ids, _, _ = get_course_directory(course_id)
     return user_map, staff_ids
 
 
@@ -161,8 +232,8 @@ def get_discussion_topics(course_id):
 
     while url:
         try:
-            r = SESSION.get(url, params=params, timeout=20)
-            if r.status_code != 200:
+            r = _canvas_get(url, params=params, timeout=25)
+            if r is None or r.status_code != 200:
                 break
             topics.extend(r.json())
             url = r.links.get("next", {}).get("url")
@@ -177,8 +248,8 @@ def get_full_view(course_id, topic_id):
     """Get full topic view including nested replies."""
     url = f"{API_URL}/courses/{course_id}/discussion_topics/{topic_id}/view"
     try:
-        r = SESSION.get(url, timeout=30)
-        if r.status_code == 200:
+        r = _canvas_get(url, timeout=30)
+        if r is not None and r.status_code == 200:
             data = r.json()
             participants = {p["id"]: p for p in data.get("participants", [])}
             view = data.get("view", [])
@@ -186,6 +257,24 @@ def get_full_view(course_id, topic_id):
     except requests.exceptions.RequestException:
         pass
     return {}, []
+
+
+def get_group_topics(course_id, topic_id):
+    """Get group sub-topic IDs for a group discussion topic."""
+    group_topics = []
+    url = f"{API_URL}/courses/{course_id}/discussion_topics/{topic_id}/group_topics"
+    params = {"per_page": 50}
+    while url:
+        try:
+            r = _canvas_get(url, params=params, timeout=25)
+            if r is None or r.status_code != 200:
+                break
+            group_topics.extend(r.json())
+            url = r.links.get("next", {}).get("url")
+            params = {}
+        except requests.exceptions.RequestException:
+            break
+    return group_topics
 
 
 def get_course_modules(course_id):
@@ -196,8 +285,8 @@ def get_course_modules(course_id):
 
     while url:
         try:
-            r = SESSION.get(url, params=params, timeout=20)
-            if r.status_code != 200:
+            r = _canvas_get(url, params=params, timeout=25)
+            if r is None or r.status_code != 200:
                 break
             modules.extend(r.json())
             url = r.links.get("next", {}).get("url")
@@ -216,8 +305,8 @@ def get_module_items(course_id, module_id):
 
     while url:
         try:
-            r = SESSION.get(url, params=params, timeout=20)
-            if r.status_code != 200:
+            r = _canvas_get(url, params=params, timeout=25)
+            if r is None or r.status_code != 200:
                 break
             items.extend(r.json())
             url = r.links.get("next", {}).get("url")
@@ -321,11 +410,21 @@ def get_cohort_and_course(sis_id, course_name_api):
     return cohort, course_code
 
 
-def collect_consolidated_rows(course_id, sis_id, course_name_api):
+def collect_course_audit(course_id, sis_id, course_name_api):
+    """Collect discussion rows, active learner count, and mapped TAs for a single course shell."""
     cohort, course_code = get_cohort_and_course(sis_id, course_name_api)
 
-    # [PERF] Single API call extracts both user_map AND staff_ids
-    user_map, staff_ids = get_course_users_with_emails(course_id)
+    # [PERF] Single paginated API call extracts user_map, staff_ids, active_students, and Canvas TAs
+    user_map, staff_ids, active_students, canvas_ta_names = get_course_directory(course_id)
+    active_learner_count = len(active_students)
+
+    # Discover all TAs mapped to active learners of this specific course shell
+    mapped_ta_set = set()
+    for stu in active_students.values():
+        assigned_stu_ta = sheets_helper.get_assigned_ta(course_code, stu["email"], stu["student_id"])
+        if assigned_stu_ta and (assigned_stu_ta.get("ta_name") or "").strip():
+            mapped_ta_set.add(assigned_stu_ta["ta_name"].strip())
+    mapped_tas = sorted(mapped_ta_set)
 
     print("  Fetching modules...")
     modules = get_course_modules(course_id)
@@ -335,7 +434,6 @@ def collect_consolidated_rows(course_id, sis_id, course_name_api):
         items = get_module_items(course_id, m["id"])
         return m.get("name", "Unknown Module"), items
 
-    # Parallelize module fetching for speed
     with ThreadPoolExecutor(max_workers=5) as executor:
         futures = [executor.submit(fetch_items, m) for m in modules]
         for f in as_completed(futures):
@@ -346,11 +444,36 @@ def collect_consolidated_rows(course_id, sis_id, course_name_api):
 
     print("  Fetching discussion topics...")
     topics = get_discussion_topics(course_id)
+
+    # Fetch full topic views (and group sub-topics if applicable) in parallel
+    def _fetch_topic_view(topic):
+        tid = topic["id"]
+        participants, view = get_full_view(course_id, tid)
+        if topic.get("group_category_id"):
+            for gt in get_group_topics(course_id, tid):
+                g_participants, g_view = get_full_view(course_id, gt["id"])
+                if g_participants:
+                    participants.update(g_participants)
+                if g_view:
+                    view.extend(g_view)
+        return tid, participants, view
+
+    topic_views = {}
+    if topics:
+        with ThreadPoolExecutor(max_workers=8) as executor:
+            futures = {executor.submit(_fetch_topic_view, t): t["id"] for t in topics}
+            for fut in as_completed(futures):
+                tid, participants, view = fut.result()
+                topic_views[tid] = (participants, view)
+
+    all_ta_emails = sheets_helper.get_all_ta_emails()
     flat_rows = []
+    seen_query_keys = set()
 
     for topic in topics:
+        topic_id = topic["id"]
         topic_title = topic.get("title", "Untitled Topic")
-        topic_module_name = topic_module_map.get(topic["id"])
+        topic_module_name = topic_module_map.get(topic_id)
 
         # Check if topic was created by a student/learner
         topic_author = topic.get("user_name") or (topic.get("author") or {}).get("display_name")
@@ -364,23 +487,29 @@ def collect_consolidated_rows(course_id, sis_id, course_name_api):
         if topic_author_id and topic_author_id not in staff_ids:
             is_student_created = True
 
-        participants, view = get_full_view(course_id, topic["id"])
+        participants, view = topic_views.get(topic_id, ({}, []))
 
         if is_student_created:
             # ────────────────────────────────────────────────────────
             # MODE A: Student-created Discussion Topic
             # ────────────────────────────────────────────────────────
+            if not topic_author_name or topic_author_name.strip() in ("", "N/A", "Unknown", "User#None", "(No student posts yet)"):
+                continue
+
+            q_key = ("topic", topic_id)
+            if q_key in seen_query_keys:
+                continue
+            seen_query_keys.add(q_key)
+
             created_on = format_created_on(topic.get("created_at"))
 
             # Evaluate replies for Mode A
             assigned_info = sheets_helper.get_assigned_ta(course_code, topic_author_email, topic_author_info.get("student_id"))
-            all_ta_emails = sheets_helper.get_all_ta_emails()
             assigned_ta_email = assigned_info["ta_email"].lower().strip() if (assigned_info and assigned_info.get("ta_email")) else None
             assigned_ta_name = assigned_info["ta_name"].strip() if (assigned_info and assigned_info.get("ta_name")) else None
 
             assigned_ta_replies = []
             other_ta_replies = []
-            all_replies = []
 
             for r in extract_all_replies(view):
                 rid      = r.get("user_id")
@@ -402,7 +531,6 @@ def collect_consolidated_rows(course_id, sis_id, course_name_api):
                     other_ta_replies.append(reply_details)
                 elif rid in staff_ids:
                     other_ta_replies.append(reply_details)
-                all_replies.append(reply_details)
 
             raw_created_on = topic.get("created_at")
 
@@ -416,8 +544,6 @@ def collect_consolidated_rows(course_id, sis_id, course_name_api):
                     replied = "Yes"
                     duration = calculate_duration_hours(raw_created_on, raw_replied_on)
                     sla_status = "Delayed Response" if (duration is not None and duration > 24) else "On Time Response"
-                    rep_names_str = assigned_ta_name or sorted_rep[0]["name"]
-                    rep_emails_str = assigned_ta_email or sorted_rep[0]["email"]
                 elif other_ta_replies:
                     sorted_rep = sorted(other_ta_replies, key=lambda x: x["time"])
                     raw_replied_on = sorted_rep[0]["time"]
@@ -427,16 +553,12 @@ def collect_consolidated_rows(course_id, sis_id, course_name_api):
                     replied = "Yes (Replied by another TA)"
                     duration = calculate_duration_hours(raw_created_on, raw_replied_on)
                     sla_status = "Delayed Response (Other TA)" if (duration is not None and duration > 24) else "On Time Response (Other TA)"
-                    rep_names_str = f"{other_name} (Other TA)"
-                    rep_emails_str = sorted_rep[0]["email"]
                 else:
                     replied = "No"
                     replied_on = ""
                     duration = ""
                     sla_status = "Pending Response"
                     first_responder = ""
-                    rep_names_str = ""
-                    rep_emails_str = ""
             else:
                 # No TA assigned to learner in ImportData_TA
                 if assigned_ta_replies or other_ta_replies:
@@ -447,16 +569,12 @@ def collect_consolidated_rows(course_id, sis_id, course_name_api):
                     replied = "Yes (No TA Assigned)"
                     duration = calculate_duration_hours(raw_created_on, raw_replied_on)
                     sla_status = "Delayed Response" if (duration is not None and duration > 24) else "On Time Response"
-                    rep_names_str = sorted_rep[0]["name"]
-                    rep_emails_str = sorted_rep[0]["email"]
                 else:
                     replied = "No (No TA Assigned)"
                     replied_on = ""
                     duration = ""
                     sla_status = "Pending (No TA Assigned)"
                     first_responder = "Unassigned"
-                    rep_names_str = ""
-                    rep_emails_str = ""
 
             flat_rows.append({
                 "Cohort"            : cohort,
@@ -483,16 +601,29 @@ def collect_consolidated_rows(course_id, sis_id, course_name_api):
                 continue
 
             for entry in view:
+                if entry.get("deleted") or (entry.get("message") is None and not entry.get("replies")):
+                    continue
+
                 uid = entry.get("user_id")
 
                 # Filter out instructor/staff top-level posts
-                if uid in staff_ids:
+                if not uid or uid in staff_ids:
                     continue
 
                 u_info = user_map.get(uid, {})
-                l_name = u_info.get("name") or f"User#{uid}"
-                l_email = (u_info.get("email") or "").strip().lower()
+                p_info = participants.get(uid, {})
+                l_name = u_info.get("name") or p_info.get("display_name") or f"User#{uid}"
+                l_email = (u_info.get("email") or p_info.get("email") or "").strip().lower()
                 l_sid = u_info.get("student_id", "N/A")
+
+                if not l_name or l_name.strip() in ("", "N/A", "Unknown", "User#None", "(No student posts yet)"):
+                    continue
+
+                entry_id = entry.get("id")
+                q_key = ("entry", entry_id) if entry_id else ("entry_fallback", topic_id, uid, entry.get("created_at"))
+                if q_key in seen_query_keys:
+                    continue
+                seen_query_keys.add(q_key)
 
                 raw_created = entry.get("created_at")
                 created_on = format_created_on(raw_created)
@@ -501,19 +632,18 @@ def collect_consolidated_rows(course_id, sis_id, course_name_api):
                 raw_replies = extract_all_replies(entry.get("replies", []))
 
                 assigned_info = sheets_helper.get_assigned_ta(course_code, l_email, l_sid)
-                all_ta_emails = sheets_helper.get_all_ta_emails()
                 assigned_ta_email = assigned_info["ta_email"].lower().strip() if (assigned_info and assigned_info.get("ta_email")) else None
                 assigned_ta_name = assigned_info["ta_name"].strip() if (assigned_info and assigned_info.get("ta_name")) else None
 
                 assigned_ta_replies = []
                 other_ta_replies = []
-                all_replies = []
 
                 for rp in raw_replies:
                     rid = rp.get("user_id")
                     ru_info = user_map.get(rid, {})
-                    rp_name = ru_info.get("name") or f"User#{rid}"
-                    rp_email = (ru_info.get("email") or "").strip().lower()
+                    rp_p_info = participants.get(rid, {})
+                    rp_name = ru_info.get("name") or rp_p_info.get("display_name") or f"User#{rid}"
+                    rp_email = (ru_info.get("email") or rp_p_info.get("email") or "").strip().lower()
 
                     rep_det = {"name": rp_name, "email": rp_email, "time": rp.get("created_at")}
                     if assigned_ta_email and rp_email == assigned_ta_email:
@@ -522,7 +652,6 @@ def collect_consolidated_rows(course_id, sis_id, course_name_api):
                         other_ta_replies.append(rep_det)
                     elif rid in staff_ids:
                         other_ta_replies.append(rep_det)
-                    all_replies.append(rep_det)
 
                 # Business Tracker SLA threshold is 24 hours
                 if assigned_info:
@@ -534,8 +663,6 @@ def collect_consolidated_rows(course_id, sis_id, course_name_api):
                         replied = "Yes"
                         duration = calculate_duration_hours(raw_created, raw_replied)
                         sla_status = "Delayed Response" if (duration is not None and duration > 24) else "On Time Response"
-                        rep_names_str = assigned_ta_name or sorted_rep[0]["name"]
-                        rep_emails_str = assigned_ta_email or sorted_rep[0]["email"]
                     elif other_ta_replies:
                         sorted_rep = sorted(other_ta_replies, key=lambda x: x["time"])
                         raw_replied = sorted_rep[0]["time"]
@@ -545,16 +672,12 @@ def collect_consolidated_rows(course_id, sis_id, course_name_api):
                         replied = "Yes (Replied by another TA)"
                         duration = calculate_duration_hours(raw_created, raw_replied)
                         sla_status = "Delayed Response (Other TA)" if (duration is not None and duration > 24) else "On Time Response (Other TA)"
-                        rep_names_str = f"{other_name} (Other TA)"
-                        rep_emails_str = sorted_rep[0]["email"]
                     else:
                         replied = "No"
                         replied_on = ""
                         duration = ""
                         sla_status = "Pending Response"
                         first_responder = ""
-                        rep_names_str = ""
-                        rep_emails_str = ""
                 else:
                     if assigned_ta_replies or other_ta_replies:
                         sorted_rep = sorted(assigned_ta_replies or other_ta_replies, key=lambda x: x["time"])
@@ -564,16 +687,12 @@ def collect_consolidated_rows(course_id, sis_id, course_name_api):
                         replied = "Yes (No TA Assigned)"
                         duration = calculate_duration_hours(raw_created, raw_replied)
                         sla_status = "Delayed Response" if (duration is not None and duration > 24) else "On Time Response"
-                        rep_names_str = sorted_rep[0]["name"]
-                        rep_emails_str = sorted_rep[0]["email"]
                     else:
                         replied = "No (No TA Assigned)"
                         replied_on = ""
                         duration = ""
                         sla_status = "Pending (No TA Assigned)"
                         first_responder = "Unassigned"
-                        rep_names_str = ""
-                        rep_emails_str = ""
 
                 flat_rows.append({
                     "Cohort"            : cohort,
@@ -592,7 +711,17 @@ def collect_consolidated_rows(course_id, sis_id, course_name_api):
                     "Assigned TA Email": assigned_ta_email or ""
                 })
 
-    return flat_rows
+    return {
+        "flat_rows": flat_rows,
+        "active_learner_count": active_learner_count,
+        "mapped_tas": mapped_tas,
+        "canvas_ta_names": canvas_ta_names
+    }
+
+
+def collect_consolidated_rows(course_id, sis_id, course_name_api):
+    """Backward-compatible wrapper returning only flat_rows."""
+    return collect_course_audit(course_id, sis_id, course_name_api)["flat_rows"]
 
 
 
@@ -641,10 +770,23 @@ def thin_border():
     return CACHED_BORDER
 
 
+def _unique_sheet_title(wb, sis_id):
+    """Sanitize and deduplicate worksheet title within Excel's 31-char limit."""
+    clean_title = re.sub(r'[:\\\/\?\*\[\]]', '_', str(sis_id))
+    safe_title = clean_title[:31] or "Course"
+    if "Sheet" in wb.sheetnames and len(wb.sheetnames) == 1 and wb.active.title == "Sheet":
+        return safe_title
+    candidate = safe_title
+    idx = 2
+    while candidate in wb.sheetnames:
+        suffix = f"_{idx}"
+        candidate = f"{clean_title[:31 - len(suffix)]}{suffix}"
+        idx += 1
+    return candidate
+
+
 def build_excel_sheet(wb, flat_rows, sis_id, course_name):
-    # Sanitize sheet title (Excel doesn't allow: : \ / ? * [ ])
-    clean_title = re.sub(r'[:\\\/\?\*\[\]]', '_', sis_id)
-    safe_title = clean_title[:31]
+    safe_title = _unique_sheet_title(wb, sis_id)
 
     if "Sheet" in wb.sheetnames and len(wb.sheetnames) == 1 and wb.active.title == "Sheet":
         ws = wb.active
@@ -673,8 +815,8 @@ def build_excel_sheet(wb, flat_rows, sis_id, course_name):
     within_sla  = len([r for r in valid_rows if "On Time" in str(r.get("SLA Status", ""))])
     outside_sla = len([r for r in valid_rows if "Delayed" in str(r.get("SLA Status", ""))])
 
-    # Pending queries average elapsed duration (hours)
-    now_dt = datetime.now()
+    # Pending queries average elapsed duration (hours) - Business Created On is UTC
+    now_dt = datetime.now(timezone.utc).replace(tzinfo=None)
     pending_durs = []
     for r in valid_rows:
         if str(r.get("Replied", "")).startswith("No"):
@@ -858,6 +1000,205 @@ def build_excel_sheet(wb, flat_rows, sis_id, course_name):
     ws.freeze_panes = "A9"
 
 
+def build_summary_sheet(wb, course_summaries):
+    """
+    Build the consolidated 'Summary' tab at index 0 of the Excel workbook.
+    Groups all queries strictly by the learner's Assigned TA per course shell.
+    Includes searched courses even when Total Queries is 0.
+    """
+    if "Summary" in wb.sheetnames:
+        del wb["Summary"]
+    ws = wb.create_sheet(title="Summary", index=0)
+
+    # Row 1: Title Block
+    ws.merge_cells("A1:I1")
+    t = ws["A1"]
+    t.value     = "EDGEWOOD DISCUSSION BOARD AUDIT  |  CONSOLIDATED SUMMARY"
+    t.font      = Font(bold=True, size=12, color=C_HDR_FG)
+    t.fill      = PatternFill("solid", fgColor=C_TITLE_BG)
+    t.alignment = Alignment(horizontal="center", vertical="center")
+    ws.row_dimensions[1].height = 28
+
+    # Row 2: Spacer
+    ws.row_dimensions[2].height = 8
+
+    # Row 3: Category / Group Headers
+    ws.merge_cells("A3:B3")
+    g_info = ws["A3"]
+    g_info.value     = "Course & TA"
+    g_info.font      = Font(bold=True, size=10, color="1F3864")
+    g_info.fill      = PatternFill("solid", fgColor="D9E1F2")
+    g_info.alignment = Alignment(horizontal="center", vertical="center")
+
+    ws.merge_cells("C3:D3")
+    g_alloc = ws["C3"]
+    g_alloc.value     = "Allocation List"
+    g_alloc.font      = Font(bold=True, size=10, color="1F3864")
+    g_alloc.fill      = PatternFill("solid", fgColor="D9E1F2")
+    g_alloc.alignment = Alignment(horizontal="center", vertical="center")
+
+    ws.merge_cells("E3:G3")
+    g_resp = ws["E3"]
+    g_resp.value     = "Response"
+    g_resp.font      = Font(bold=True, size=10, color="375623")
+    g_resp.fill      = PatternFill("solid", fgColor="E2EFDA")
+    g_resp.alignment = Alignment(horizontal="center", vertical="center")
+
+    ws.merge_cells("H3:I3")
+    g_pend = ws["H3"]
+    g_pend.value     = "Pending"
+    g_pend.font      = Font(bold=True, size=10, color="C00000")
+    g_pend.fill      = PatternFill("solid", fgColor="FCE4D6")
+    g_pend.alignment = Alignment(horizontal="center", vertical="center")
+
+    for col in range(1, 10):
+        ws.cell(row=3, column=col).border = CACHED_BORDER
+    ws.row_dimensions[3].height = 22
+
+    # Row 4: Column Headers
+    headers = [
+        "Course", "TA", "Learner Count", "Total Queries",
+        "Within SLA", "Outside SLA", "Avg Response Hr.",
+        "Pending Count", "Avg Pending response Hr."
+    ]
+    col_widths = [30, 26, 15, 15, 13, 13, 18, 15, 24]
+    for ci, (h, w) in enumerate(zip(headers, col_widths), start=1):
+        c = ws.cell(row=4, column=ci, value=h)
+        c.font      = CACHED_HDR_FONT
+        c.fill      = CACHED_HDR_FILL
+        c.alignment = CACHED_HDR_ALIGN
+        c.border    = CACHED_BORDER
+        ws.column_dimensions[get_column_letter(ci)].width = w
+    ws.row_dimensions[4].height = 26
+
+    now_dt = datetime.now(timezone.utc).replace(tzinfo=None)
+    row_idx = 5
+
+    grand_learners = 0
+    grand_queries = 0
+    grand_within = 0
+    grand_outside = 0
+    grand_pending = 0
+    grand_resp_durs = []
+    grand_pend_durs = []
+
+    for c_idx, c_info in enumerate(course_summaries):
+        sis_id = c_info.get("sis_id", "")
+        learner_count = int(c_info.get("active_learner_count") or 0)
+        flat_rows = c_info.get("flat_rows") or []
+        mapped_tas = c_info.get("mapped_tas") or []
+        canvas_tas = c_info.get("canvas_ta_names") or []
+
+        valid_rows = [
+            r for r in flat_rows
+            if r.get("Learner Name") and r["Learner Name"] not in ("(No student posts yet)", "N/A", "Unknown", "User#None", "")
+        ]
+
+        ta_buckets = {}
+        for ta in mapped_tas:
+            ta_clean = ta.strip()
+            if ta_clean and ta_clean not in ta_buckets:
+                ta_buckets[ta_clean] = {"within": 0, "outside": 0, "resp_durs": [], "pending": 0, "pend_durs": []}
+
+        for r in valid_rows:
+            assigned_ta = (r.get("Assigned TA (Needs to Reply)") or "").strip() or "Unassigned"
+            if assigned_ta not in ta_buckets:
+                ta_buckets[assigned_ta] = {"within": 0, "outside": 0, "resp_durs": [], "pending": 0, "pend_durs": []}
+
+            b = ta_buckets[assigned_ta]
+            rep_val = str(r.get("Replied", "")).strip()
+            sla_st  = str(r.get("SLA Status", "")).strip()
+
+            if rep_val.startswith("No") or "Pending" in sla_st:
+                b["pending"] += 1
+                created_dt = sheets_helper.parse_date_string(r.get("Created On"))
+                if created_dt:
+                    p_hrs = max(0.0, round((now_dt - created_dt).total_seconds() / 3600.0, 1))
+                    b["pend_durs"].append(p_hrs)
+                    grand_pend_durs.append(p_hrs)
+            else:
+                if "On Time" in sla_st:
+                    b["within"] += 1
+                elif "Delayed" in sla_st:
+                    b["outside"] += 1
+                dur_val = r.get("Duration (Hours)")
+                if isinstance(dur_val, (int, float)):
+                    b["resp_durs"].append(dur_val)
+                    grand_resp_durs.append(dur_val)
+
+        if not ta_buckets:
+            fallback_tas = [t.strip() for t in canvas_tas if t.strip()] or ["Unassigned"]
+            for ft in fallback_tas:
+                ta_buckets[ft] = {"within": 0, "outside": 0, "resp_durs": [], "pending": 0, "pend_durs": []}
+
+        grand_learners += learner_count
+        course_bg = C_ALT_BG if c_idx % 2 == 1 else "FFFFFF"
+
+        # Sort TAs alphabetically, keeping "Unassigned" last
+        sorted_tas = sorted(ta_buckets.keys(), key=lambda x: (x == "Unassigned", x.lower()))
+
+        for ta_name in sorted_tas:
+            b = ta_buckets[ta_name]
+            total_q = b["within"] + b["outside"] + b["pending"]
+            avg_resp = round(sum(b["resp_durs"]) / len(b["resp_durs"]), 2) if b["resp_durs"] else 0
+            avg_pend = round(sum(b["pend_durs"]) / len(b["pend_durs"]), 2) if b["pend_durs"] else 0
+
+            grand_queries += total_q
+            grand_within  += b["within"]
+            grand_outside += b["outside"]
+            grand_pending += b["pending"]
+
+            out_bg = "FFC7CE" if b["outside"] > 0 else course_bg
+            out_fg = "9C0006" if b["outside"] > 0 else "000000"
+            pend_bg = C_NO_BG if b["pending"] > 0 else (C_YES_BG if total_q > 0 else course_bg)
+            pend_fg = C_NO_FG if b["pending"] > 0 else (C_YES_FG if total_q > 0 else "000000")
+
+            row_vals = [
+                (sis_id,         "left",   course_bg, "000000", True),
+                (ta_name,        "left",   course_bg, "000000", False),
+                (learner_count,  "center", course_bg, "000000", False),
+                (total_q,        "center", course_bg, "000000", True),
+                (b["within"],    "center", course_bg, "375623" if b["within"] > 0 else "000000", b["within"] > 0),
+                (b["outside"],   "center", out_bg,    out_fg,   b["outside"] > 0),
+                (avg_resp,       "center", course_bg, "000000", False),
+                (b["pending"],   "center", pend_bg,   pend_fg,  b["pending"] > 0),
+                (avg_pend,       "center", course_bg, "000000", False),
+            ]
+            for ci, (val, align, bg, fg, bold) in enumerate(row_vals, start=1):
+                cell = ws.cell(row=row_idx, column=ci, value=val)
+                cell.font = _get_font(bold, fg)
+                cell.fill = _get_fill(bg)
+                cell.alignment = _get_align(align)
+                cell.border = CACHED_BORDER
+            ws.row_dimensions[row_idx].height = 20
+            row_idx += 1
+
+    # Grand Total Row
+    grand_avg_resp = round(sum(grand_resp_durs) / len(grand_resp_durs), 2) if grand_resp_durs else 0
+    grand_avg_pend = round(sum(grand_pend_durs) / len(grand_pend_durs), 2) if grand_pend_durs else 0
+    total_vals = [
+        ("TOTAL", "left"),
+        (f"{len(course_summaries)} Course(s)", "left"),
+        (grand_learners, "center"),
+        (grand_queries, "center"),
+        (grand_within, "center"),
+        (grand_outside, "center"),
+        (grand_avg_resp, "center"),
+        (grand_pending, "center"),
+        (grand_avg_pend, "center"),
+    ]
+    for ci, (val, align) in enumerate(total_vals, start=1):
+        cell = ws.cell(row=row_idx, column=ci, value=val)
+        cell.font = _get_font(True, "1F3864")
+        cell.fill = _get_fill("D9E1F2")
+        cell.alignment = _get_align(align)
+        cell.border = CACHED_BORDER
+    ws.row_dimensions[row_idx].height = 22
+
+    ws.freeze_panes = "A5"
+    return ws
+
+
 # ──────────────────────────────────────────────────────────────────
 #  MAIN RUNNER
 # ──────────────────────────────────────────────────────────────────
@@ -891,7 +1232,7 @@ def main():
         sys.exit(1)
 
     wb = openpyxl.Workbook()
-    processed_count = 0
+    course_summaries = []
 
     for sis_id in sis_ids:
         print(f"\n" + "-"*50)
@@ -906,19 +1247,24 @@ def main():
         course_name = course.get("name", "Unknown Course")
         print(f"  Found --> [{course_id}] {course_name}")
 
-        flat_rows = collect_consolidated_rows(course_id, sis_id, course_name)
-        has_real_data = any(r.get("Learner Name") not in ("(No student posts yet)", "N/A", "Unknown", "User#None", "") for r in flat_rows)
-
-        if not flat_rows or not has_real_data:
-            print(f"  [!] No student discussions found in this course. Skipping tab.")
-            continue
+        audit_res = collect_course_audit(course_id, sis_id, course_name)
+        flat_rows = audit_res["flat_rows"]
 
         build_excel_sheet(wb, flat_rows, sis_id, course_name)
-        processed_count += 1
+        course_summaries.append({
+            "sis_id": sis_id,
+            "course_name": course_name,
+            "active_learner_count": audit_res["active_learner_count"],
+            "mapped_tas": audit_res["mapped_tas"],
+            "canvas_ta_names": audit_res["canvas_ta_names"],
+            "flat_rows": flat_rows,
+        })
 
-    if processed_count == 0:
+    if not course_summaries:
         print("\n  [!] No courses were successfully processed. Excel not saved.")
         sys.exit(1)
+
+    build_summary_sheet(wb, course_summaries)
 
     timestamp = datetime.now().strftime('%Y%m%d_%H%M')
     fname = os.path.join(SCRIPT_DIR, f"MultiCourse_Discussion_Audit_{timestamp}.xlsx")
@@ -926,7 +1272,7 @@ def main():
     wb.save(fname)
     print(f"\n" + "="*65)
     print(f"  Excel saved --> {fname}")
-    print(f"  Total Courses Processed: {processed_count}")
+    print(f"  Total Courses Processed: {len(course_summaries)}")
     print("  Done!\n")
 
     try:

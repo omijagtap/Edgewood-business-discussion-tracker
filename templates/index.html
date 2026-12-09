@@ -1992,8 +1992,8 @@
             }, 300);
         }
 
-        // Existing Audit Form Logic
-        document.getElementById('tracker-form').addEventListener('submit', function (e) {
+        // Existing Audit Form Logic (Stateless chunked pipeline for Vercel reliability on 10+ courses)
+        document.getElementById('tracker-form').addEventListener('submit', async function (e) {
 
             e.preventDefault();
             const course_codes = document.getElementById('course_codes').value;
@@ -2021,71 +2021,151 @@
                 progContainer.classList.add('opacity-100', 'translate-y-0');
             }, 50);
 
-            progText.innerHTML = 'Connecting to Server...';
-
-            fetch('/start', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ course_codes: course_codes })
-            }).then(async res => {
-                const text = await res.text();
-                let data;
-                try {
-                    data = JSON.parse(text);
-                } catch (e) {
-                    throw new Error(`Server returned HTTP ${res.status}`);
-                }
-                if (!res.ok || data.error) {
-                    throw new Error(data.error || `Server error (${res.status})`);
-                }
-                return data;
-            }).then(data => {
-                const taskId = data.task_id;
-
-                // Poll server for live updates from Python script
-                const poll = setInterval(() => {
-                    fetch('/status/' + taskId).then(r => r.json()).then(sData => {
-                        const status = sData.status;
-
-                        if (status === 'COMPLETE') {
-                            clearInterval(poll);
-                            progText.innerHTML = '<span class="text-[#4ade80]">✔ Audit Completed! Downloading Excel File & Syncing Database...</span>';
-
-                            // Trigger background dashboard cache updates
-                            setTimeout(() => {
-                                window.location.href = '/download/' + taskId;
-                                setTimeout(() => {
-                                    resetUI();
-                                    // Refresh dashboard background cache so switching tabs has latest data
-                                    fetch('/api/dashboard').catch(err => console.error("Bg sync failed", err));
-                                }, 2000);
-                            }, 1000);
-                        } else if (status.startsWith('ERROR')) {
-                            clearInterval(poll);
-                            progText.innerHTML = '<span class="text-[#f87171]">✖ ' + status + '</span>';
-                            setTimeout(resetUI, 4500);
-                        } else {
-                            progText.innerText = '> ' + status;
-                        }
-                    }).catch(err => console.error(err));
-                }, 500); // 500ms polling for that fast terminal feeling
-            }).catch(err => {
-                console.error("Audit start error:", err);
-                progText.innerHTML = '<span class="text-[#f87171]">✖ ' + (err.message || 'Error connecting to server.') + '</span>';
-                alert(err.message || "Error connecting to server.");
-                resetUI();
-            });
-
             function resetUI() {
-                // Revert button
                 btn.classList.remove('bg-[rgba(255,255,255,0.03)]', 'text-[rgba(255,255,255,0.4)]', 'pointer-events-none');
                 btn.classList.add('bg-white/10', 'hover:bg-white/15', 'text-white', 'shadow-lg');
                 btnText.innerHTML = 'Download Audit Report';
                 btnIcon.classList.remove('hidden');
 
-                // Hide terminal
                 progContainer.classList.remove('opacity-100', 'translate-y-0');
                 progContainer.classList.add('opacity-0', 'translate-y-4');
+            }
+
+            async function postJsonWithParse(url, payload) {
+                const res = await fetch(url, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+                const text = await res.text();
+                let data;
+                try {
+                    data = JSON.parse(text);
+                } catch (err) {
+                    throw new Error(`Server returned HTTP ${res.status}`);
+                }
+                if (!res.ok || data.error || data.ok === false) {
+                    throw new Error(data.error || `Server error (${res.status})`);
+                }
+                return data;
+            }
+
+            try {
+                progText.innerText = '> Connecting to Canvas & syncing TA directory...';
+                const initData = await postJsonWithParse('/api/audit/init', { course_codes });
+                const courses = initData.courses || [];
+                const total = courses.length;
+
+                if (initData.skipped && initData.skipped.length > 0) {
+                    progText.innerText = `> Skipped ${initData.skipped.length} non-Business course(s). Auditing ${total} course(s)...`;
+                }
+
+                const auditedCourses = [];
+                const missingCourses = [];
+                const failedCourses = [];
+
+                for (let i = 0; i < total; i++) {
+                    const sisId = courses[i];
+                    progText.innerText = `> [${i + 1}/${total}] Auditing ${sisId} (learners, discussions & Google Sheet sync)...`;
+
+                    let cData = null;
+                    let lastErr = null;
+                    for (let attempt = 0; attempt < 2; attempt++) {
+                        try {
+                            cData = await postJsonWithParse('/api/audit/course', { sis_id: sisId });
+                            lastErr = null;
+                            break;
+                        } catch (err) {
+                            lastErr = err;
+                            if (attempt === 0) {
+                                progText.innerText = `> [${i + 1}/${total}] Retrying ${sisId}...`;
+                                await new Promise(r => setTimeout(r, 800));
+                            }
+                        }
+                    }
+
+                    if (lastErr || !cData) {
+                        failedCourses.push(`${sisId} (${lastErr ? lastErr.message : 'Failed'})`);
+                        continue;
+                    }
+                    if (!cData.found) {
+                        missingCourses.push(sisId);
+                        continue;
+                    }
+                    auditedCourses.push(cData);
+                }
+
+                if (auditedCourses.length === 0) {
+                    const reason = failedCourses.length
+                        ? `Failed: ${failedCourses.join(', ')}`
+                        : `Course(s) not found in Canvas: ${missingCourses.join(', ')}`;
+                    throw new Error(reason);
+                }
+
+                progText.innerText = `> Building consolidated Excel (Summary + ${auditedCourses.length} course tab(s))...`;
+
+                const jsonStr = JSON.stringify({ courses: auditedCourses });
+                let excelRes;
+                if (typeof CompressionStream !== 'undefined' && jsonStr.length > 100000) {
+                    const stream = new Blob([jsonStr]).stream().pipeThrough(new CompressionStream('gzip'));
+                    const compressedBuf = await new Response(stream).arrayBuffer();
+                    excelRes = await fetch('/api/audit/build-excel', {
+                        method: 'POST',
+                        headers: {
+                            'Content-Type': 'application/json',
+                            'Content-Encoding': 'gzip'
+                        },
+                        body: compressedBuf
+                    });
+                } else {
+                    excelRes = await fetch('/api/audit/build-excel', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: jsonStr
+                    });
+                }
+
+                if (!excelRes.ok) {
+                    let errMsg = `Excel build failed (HTTP ${excelRes.status})`;
+                    try {
+                        const errJson = await excelRes.json();
+                        if (errJson && errJson.error) errMsg = errJson.error;
+                    } catch (_) {}
+                    throw new Error(errMsg);
+                }
+
+                const blob = await excelRes.blob();
+                const firstSis = auditedCourses[0].sis_id.replace(/[^A-Za-z0-9_\-]+/g, '_');
+                let filename = `MultiCourse_Discussion_Audit_${firstSis}.xlsx`;
+                const disp = excelRes.headers.get('Content-Disposition') || '';
+                const fnMatch = disp.match(/filename="?([^"]+)"?/i);
+                if (fnMatch && fnMatch[1]) {
+                    filename = fnMatch[1];
+                }
+
+                const url = window.URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = filename;
+                document.body.appendChild(a);
+                a.click();
+                a.remove();
+                setTimeout(() => window.URL.revokeObjectURL(url), 5000);
+
+                const notes = [];
+                if (missingCourses.length) notes.push(`Not found: ${missingCourses.join(', ')}`);
+                if (failedCourses.length) notes.push(`Errors: ${failedCourses.join(', ')}`);
+                const suffix = notes.length ? ` (${notes.join(' | ')})` : '';
+                progText.innerHTML = `<span class="text-[#4ade80]">✔ Audit Completed! Downloaded ${auditedCourses.length} course(s) + Summary tab${suffix}.</span>`;
+
+                setTimeout(() => {
+                    resetUI();
+                    fetch('/api/dashboard?refresh=true').catch(err => console.error("Bg sync failed", err));
+                }, 2500);
+            } catch (err) {
+                console.error("Audit error:", err);
+                progText.innerHTML = '<span class="text-[#f87171]">✖ ERROR: ' + (err.message || 'Error connecting to server.') + '</span>';
+                setTimeout(resetUI, 4500);
             }
         });
 

@@ -1,6 +1,8 @@
 import os
 import io
 import re
+import gzip
+import json
 import time
 import uuid
 import threading
@@ -90,18 +92,56 @@ def custom_print(*args, **kwargs):
 
 builtins.print = custom_print
 
+def _parse_and_filter_sis_ids(course_codes_input):
+    """Parse comma/whitespace-separated SIS IDs, deduplicate preserving order, and filter for Business (BUS) courses."""
+    if "," in course_codes_input:
+        raw_ids = [s.strip() for s in course_codes_input.split(",") if s.strip()]
+    else:
+        raw_ids = [s.strip() for s in course_codes_input.split() if s.strip()]
+
+    valid_ids = []
+    skipped = []
+    seen = set()
+    for s in raw_ids:
+        clean_sis = s.strip()
+        key = clean_sis.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        if not clean_sis.upper().startswith("BUS"):
+            skipped.append({"sis_id": clean_sis, "reason": "Not a Business course"})
+            continue
+        valid_ids.append(clean_sis)
+    return raw_ids, valid_ids, skipped
+
+
+def _push_sheet_with_retry(flat_rows, sis_id, course_name):
+    """Push audited rows to Google Sheets with single retry on 429 rate-limit."""
+    try:
+        sheets_helper.push_to_google_sheet(flat_rows, sis_id, course_name)
+        sheets_helper._dashboard_cache["data"] = None
+        return True, None
+    except Exception as e:
+        if "429" in str(e) or "Quota exceeded" in str(e):
+            time.sleep(2.0)
+            try:
+                sheets_helper.push_to_google_sheet(flat_rows, sis_id, course_name)
+                sheets_helper._dashboard_cache["data"] = None
+                return True, None
+            except Exception as e2:
+                return False, str(e2)
+        return False, str(e)
+
+
 def run_audit(task_id, course_codes_input):
     global current_task_id
     current_task_id = task_id
     update_task_progress(task_id, "Initializing Canvas API Connection...")
     
     try:
-        if "," in course_codes_input:
-            sis_ids = [s.strip() for s in course_codes_input.split(",") if s.strip()]
-        else:
-            sis_ids = [s.strip() for s in course_codes_input.split() if s.strip()]
+        raw_ids, valid_ids, skipped = _parse_and_filter_sis_ids(course_codes_input)
 
-        if not sis_ids:
+        if not raw_ids:
             update_task_progress(task_id, "ERROR: No valid SIS IDs found in input.")
             return
 
@@ -114,63 +154,63 @@ def run_audit(task_id, course_codes_input):
         sheets_helper.get_import_data_ta(force_refresh=True)
 
         wb = openpyxl.Workbook()
-        processed_count = 0
+        course_summaries = []
 
-        for sis_id in sis_ids:
-            # Business Tracker specific filter
-            clean_sis = sis_id.strip()
-            if not clean_sis.upper().startswith("BUS"):
-                update_task_progress(task_id, f"Skipping {sis_id} (Not a Business course).")
-                time.sleep(1)
-                continue
-            sis_id = clean_sis
+        for sk in skipped:
+            update_task_progress(task_id, f"Skipping {sk['sis_id']} ({sk['reason']}).")
+            time.sleep(0.5)
 
+        for sis_id in valid_ids:
             update_task_progress(task_id, f"Locating Course: {sis_id}...")
             course = da.find_course(sis_id)
             if not course:
                 update_task_progress(task_id, f"Could not find Course: {sis_id}. Skipping...")
-                time.sleep(1)
+                time.sleep(0.5)
                 continue
                 
             course_id = course["id"]
             course_name = course.get("name", "Unknown Course")
             
-            # This calls the original function which has all the print statements we intercept!
-            flat_rows = da.collect_consolidated_rows(course_id, sis_id, course_name)
-            
+            audit_res = da.collect_course_audit(course_id, sis_id, course_name)
+            flat_rows = audit_res["flat_rows"]
             has_real_data = any(r.get("Learner Name") not in ("(No student posts yet)", "N/A", "Unknown", "User#None", "") for r in flat_rows)
 
-            if not flat_rows or not has_real_data:
-                update_task_progress(task_id, f"No discussions found in {sis_id}. Skipping...")
-                time.sleep(1)
-                continue
-
-            update_task_progress(task_id, "Compiling Data into Excel Structure...")
+            update_task_progress(task_id, f"Compiling {sis_id} into Excel Structure...")
             da.build_excel_sheet(wb, flat_rows, sis_id, course_name)
-            try:
-                update_task_progress(task_id, "Syncing Report to Google Sheet Database...")
-                sheets_helper.push_to_google_sheet(flat_rows, sis_id, course_name)
-                # Bust the dashboard cache so next fetch reflects new audit data
-                sheets_helper._dashboard_cache["data"] = None
-            except Exception as e:
-                original_print(f"Error pushing to Google Sheets: {e}")
-            processed_count += 1
+            course_summaries.append({
+                "sis_id": sis_id,
+                "course_name": course_name,
+                "active_learner_count": audit_res["active_learner_count"],
+                "mapped_tas": audit_res["mapped_tas"],
+                "canvas_ta_names": audit_res["canvas_ta_names"],
+                "flat_rows": flat_rows,
+            })
 
-        if processed_count == 0:
-            update_task_progress(task_id, "ERROR: No student discussions found in any course.")
+            if has_real_data:
+                update_task_progress(task_id, f"Syncing {sis_id} to Google Sheet Database...")
+                ok, err = _push_sheet_with_retry(flat_rows, sis_id, course_name)
+                if not ok:
+                    original_print(f"Error pushing to Google Sheets: {err}")
+
+        if not course_summaries:
+            update_task_progress(task_id, "ERROR: No matching courses found in Canvas.")
             return
 
         if "Sheet" in wb.sheetnames and len(wb.sheetnames) > 1:
             del wb["Sheet"]
+
+        update_task_progress(task_id, "Building Consolidated Summary Tab...")
+        da.build_summary_sheet(wb, course_summaries)
 
         update_task_progress(task_id, "Finalizing Output File...")
         output = io.BytesIO()
         wb.save(output)
         output.seek(0)
         
+        first_sis = course_summaries[0]["sis_id"].replace(' ', '_')
         task_results[task_id] = {
             "file": output,
-            "filename": f"MultiCourse_Discussion_Audit_{sis_ids[0].replace(' ', '_')}.xlsx"
+            "filename": f"MultiCourse_Discussion_Audit_{first_sis}.xlsx"
         }
         try:
             with open(os.path.join('/tmp', f"task_{task_id}.xlsx"), 'wb') as f:
@@ -260,6 +300,130 @@ def download(task_id):
             mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
         )
     return "File not found or expired.", 404
+
+
+@app.route('/api/audit/init', methods=['POST'])
+@app.route('/api/index/audit/init', methods=['POST'])
+@app.route('/api/index/api/audit/init', methods=['POST'])
+def api_audit_init():
+    """Stateless step 1: validate Canvas connection, refresh TA directory, parse course list."""
+    data = request.get_json(silent=True) or {}
+    course_codes_input = (data.get('course_codes') or '').strip()
+    if not course_codes_input:
+        return jsonify({"ok": False, "error": "Please enter at least one course code."}), 400
+
+    raw_ids, valid_ids, skipped = _parse_and_filter_sis_ids(course_codes_input)
+    if not raw_ids:
+        return jsonify({"ok": False, "error": "No valid SIS IDs found in input."}), 400
+    if not valid_ids:
+        return jsonify({"ok": False, "error": "No Business (BUS) courses found in input.", "skipped": skipped}), 400
+
+    if not da.check_connection():
+        return jsonify({"ok": False, "error": "Canvas API connection failed. Check your access token."}), 500
+
+    try:
+        sheets_helper.get_import_data_ta(force_refresh=True)
+    except Exception as e:
+        original_print(f"Warning: ImportData_TA refresh failed: {e}")
+
+    return jsonify({
+        "ok": True,
+        "courses": valid_ids,
+        "skipped": skipped
+    })
+
+
+@app.route('/api/audit/course', methods=['POST'])
+@app.route('/api/index/audit/course', methods=['POST'])
+@app.route('/api/index/api/audit/course', methods=['POST'])
+def api_audit_course():
+    """Stateless step 2: audit a single course shell and sync to Google Sheets (safe within Vercel timeout)."""
+    data = request.get_json(silent=True) or {}
+    sis_id = (data.get('sis_id') or '').strip()
+    if not sis_id:
+        return jsonify({"ok": False, "error": "sis_id is required."}), 400
+
+    try:
+        course = da.find_course(sis_id)
+        if not course:
+            return jsonify({"ok": True, "found": False, "sis_id": sis_id})
+
+        course_id = course["id"]
+        course_name = course.get("name", "Unknown Course")
+
+        audit_res = da.collect_course_audit(course_id, sis_id, course_name)
+        flat_rows = audit_res["flat_rows"]
+        has_real_data = any(
+            r.get("Learner Name") not in ("(No student posts yet)", "N/A", "Unknown", "User#None", "")
+            for r in flat_rows
+        )
+
+        sheet_synced = False
+        sheet_error = None
+        if has_real_data:
+            sheet_synced, sheet_error = _push_sheet_with_retry(flat_rows, sis_id, course_name)
+            if not sheet_synced:
+                original_print(f"Error pushing {sis_id} to Google Sheets: {sheet_error}")
+
+        return jsonify({
+            "ok": True,
+            "found": True,
+            "sis_id": sis_id,
+            "course_name": course_name,
+            "active_learner_count": audit_res["active_learner_count"],
+            "mapped_tas": audit_res["mapped_tas"],
+            "canvas_ta_names": audit_res["canvas_ta_names"],
+            "has_real_data": has_real_data,
+            "flat_rows": flat_rows,
+            "sheet_synced": sheet_synced,
+            "sheet_error": sheet_error
+        })
+    except Exception as e:
+        original_print(f"Error auditing course {sis_id}: {e}")
+        return jsonify({"ok": False, "sis_id": sis_id, "error": str(e)}), 500
+
+
+@app.route('/api/audit/build-excel', methods=['POST'])
+@app.route('/api/index/audit/build-excel', methods=['POST'])
+@app.route('/api/index/api/audit/build-excel', methods=['POST'])
+def api_audit_build_excel():
+    """Stateless step 3: assemble consolidated Excel workbook (Summary tab + per-course tabs) and stream download."""
+    try:
+        if request.headers.get('Content-Encoding', '').lower() == 'gzip':
+            raw_bytes = gzip.decompress(request.get_data())
+            data = json.loads(raw_bytes.decode('utf-8'))
+        else:
+            data = request.get_json(silent=True) or {}
+
+        courses = data.get("courses") or []
+        if not courses:
+            return jsonify({"ok": False, "error": "No audited courses provided."}), 400
+
+        wb = openpyxl.Workbook()
+        for c in courses:
+            da.build_excel_sheet(wb, c.get("flat_rows") or [], c.get("sis_id", "Course"), c.get("course_name", "Unknown Course"))
+
+        if "Sheet" in wb.sheetnames and len(wb.sheetnames) > 1:
+            del wb["Sheet"]
+
+        da.build_summary_sheet(wb, courses)
+
+        output = io.BytesIO()
+        wb.save(output)
+        output.seek(0)
+
+        first_sis = re.sub(r'[^A-Za-z0-9_\-]+', '_', str(courses[0].get("sis_id", "Audit")))
+        filename = f"MultiCourse_Discussion_Audit_{first_sis}.xlsx"
+
+        return send_file(
+            output,
+            as_attachment=True,
+            download_name=filename,
+            mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        )
+    except Exception as e:
+        original_print(f"Error building consolidated Excel: {e}")
+        return jsonify({"ok": False, "error": str(e)}), 500
 
 @app.route('/api/dashboard')
 @app.route('/dashboard')
