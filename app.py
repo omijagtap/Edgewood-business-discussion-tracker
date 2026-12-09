@@ -182,6 +182,7 @@ def run_audit(task_id, course_codes_input):
                 "course_name": course_name,
                 "active_learner_count": audit_res["active_learner_count"],
                 "mapped_tas": audit_res["mapped_tas"],
+                "ta_learner_counts": audit_res["ta_learner_counts"],
                 "canvas_ta_names": audit_res["canvas_ta_names"],
                 "flat_rows": flat_rows,
             })
@@ -372,6 +373,7 @@ def api_audit_course():
             "course_name": course_name,
             "active_learner_count": audit_res["active_learner_count"],
             "mapped_tas": audit_res["mapped_tas"],
+            "ta_learner_counts": audit_res["ta_learner_counts"],
             "canvas_ta_names": audit_res["canvas_ta_names"],
             "has_real_data": has_real_data,
             "flat_rows": flat_rows,

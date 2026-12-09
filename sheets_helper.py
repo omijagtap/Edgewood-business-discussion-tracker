@@ -492,6 +492,9 @@ def get_import_data_ta(force_refresh=False):
     by_email = {}
     all_ta_emails = set()
     ta_name_map = {}
+    course_ta_counts = {}
+    course_ta_display = {}
+    seen_course_ta_students = set()
 
     try:
         gc = get_google_client()
@@ -511,16 +514,17 @@ def get_import_data_ta(force_refresh=False):
         if ws_import is not None:
             rows = ws_import.get_all_values()
             if len(rows) > 1:
-                for r in rows[1:]:  # skip header
-                    if len(r) < 7:
+                for idx, r in enumerate(rows[1:], start=2):  # skip header
+                    if len(r) < 6:
                         continue
-                    course_raw = r[1].strip()
+                    padded = r + [""] * (7 - len(r))
+                    course_raw = padded[1].strip()
                     norm_c = normalize_course_code(course_raw)
-                    sid = r[2].strip()
-                    sname = r[3].strip()
-                    semail = r[4].strip().lower()
-                    ta_name = r[5].strip()
-                    ta_email = r[6].strip().lower()
+                    sid = padded[2].strip()
+                    sname = padded[3].strip()
+                    semail = padded[4].strip().lower()
+                    ta_name = padded[5].strip()
+                    ta_email = padded[6].strip().lower()
 
                     if not norm_c:
                         continue
@@ -540,6 +544,20 @@ def get_import_data_ta(force_refresh=False):
                         by_email[semail] = record
                     if sid:
                         by_course_id[(norm_c, sid)] = record
+
+                    if ta_name:
+                        ta_key = ta_name.lower()
+                        if norm_c not in course_ta_counts:
+                            course_ta_counts[norm_c] = {}
+                        if (norm_c, ta_key) not in course_ta_display:
+                            course_ta_display[(norm_c, ta_key)] = ta_name
+                        disp_ta = course_ta_display[(norm_c, ta_key)]
+
+                        stu_ident = semail or sid or sname.lower() or f"row_{idx}"
+                        dedup_key = (norm_c, ta_key, stu_ident)
+                        if dedup_key not in seen_course_ta_students:
+                            seen_course_ta_students.add(dedup_key)
+                            course_ta_counts[norm_c][disp_ta] = course_ta_counts[norm_c].get(disp_ta, 0) + 1
 
                     if ta_email:
                         all_ta_emails.add(ta_email)
@@ -564,7 +582,8 @@ def get_import_data_ta(force_refresh=False):
             "by_course_id": by_course_id,
             "by_email": by_email,
             "all_ta_emails": frozenset(all_ta_emails),
-            "ta_name_map": ta_name_map
+            "ta_name_map": ta_name_map,
+            "course_ta_counts": course_ta_counts
         }
         _import_data_cache["data"] = result
         _import_data_cache["fetched_at"] = now
@@ -577,9 +596,17 @@ def get_import_data_ta(force_refresh=False):
             "by_course_id": by_course_id,
             "by_email": by_email,
             "all_ta_emails": frozenset(all_ta_emails or LOCAL_SAFETY_TA_EMAILS),
-            "ta_name_map": ta_name_map
+            "ta_name_map": ta_name_map,
+            "course_ta_counts": course_ta_counts
         }
         return _import_data_cache["data"] or fallback_res
+
+
+def get_course_ta_learner_counts(course_code, force_refresh=False):
+    """Return {ta_name: learner_count} from ImportData_TA for the given course code."""
+    directory = get_import_data_ta(force_refresh=force_refresh)
+    norm_c = normalize_course_code(course_code)
+    return dict(directory.get("course_ta_counts", {}).get(norm_c, {}))
 
 
 def get_assigned_ta(course_code, student_email, student_id=None):

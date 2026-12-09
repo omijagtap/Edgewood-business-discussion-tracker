@@ -418,13 +418,9 @@ def collect_course_audit(course_id, sis_id, course_name_api):
     user_map, staff_ids, active_students, canvas_ta_names = get_course_directory(course_id)
     active_learner_count = len(active_students)
 
-    # Discover all TAs mapped to active learners of this specific course shell
-    mapped_ta_set = set()
-    for stu in active_students.values():
-        assigned_stu_ta = sheets_helper.get_assigned_ta(course_code, stu["email"], stu["student_id"])
-        if assigned_stu_ta and (assigned_stu_ta.get("ta_name") or "").strip():
-            mapped_ta_set.add(assigned_stu_ta["ta_name"].strip())
-    mapped_tas = sorted(mapped_ta_set)
+    # Discover all TAs and their learner counts from Google Sheet ImportData_TA for this course
+    ta_learner_counts = sheets_helper.get_course_ta_learner_counts(course_code)
+    mapped_tas = sorted(ta_learner_counts.keys())
 
     print("  Fetching modules...")
     modules = get_course_modules(course_id)
@@ -715,6 +711,7 @@ def collect_course_audit(course_id, sis_id, course_name_api):
         "flat_rows": flat_rows,
         "active_learner_count": active_learner_count,
         "mapped_tas": mapped_tas,
+        "ta_learner_counts": ta_learner_counts,
         "canvas_ta_names": canvas_ta_names
     }
 
@@ -1084,10 +1081,11 @@ def build_summary_sheet(wb, course_summaries):
 
     for c_idx, c_info in enumerate(course_summaries):
         sis_id = c_info.get("sis_id", "")
-        learner_count = int(c_info.get("active_learner_count") or 0)
         flat_rows = c_info.get("flat_rows") or []
         mapped_tas = c_info.get("mapped_tas") or []
         canvas_tas = c_info.get("canvas_ta_names") or []
+        ta_learner_counts = c_info.get("ta_learner_counts") or {}
+        ta_counts_ci = {k.strip().lower(): int(v) for k, v in ta_learner_counts.items() if k and k.strip()}
 
         valid_rows = [
             r for r in flat_rows
@@ -1095,7 +1093,7 @@ def build_summary_sheet(wb, course_summaries):
         ]
 
         ta_buckets = {}
-        for ta in mapped_tas:
+        for ta in list(ta_learner_counts.keys()) + list(mapped_tas):
             ta_clean = ta.strip()
             if ta_clean and ta_clean not in ta_buckets:
                 ta_buckets[ta_clean] = {"within": 0, "outside": 0, "resp_durs": [], "pending": 0, "pend_durs": []}
@@ -1131,7 +1129,6 @@ def build_summary_sheet(wb, course_summaries):
             for ft in fallback_tas:
                 ta_buckets[ft] = {"within": 0, "outside": 0, "resp_durs": [], "pending": 0, "pend_durs": []}
 
-        grand_learners += learner_count
         course_bg = C_ALT_BG if c_idx % 2 == 1 else "FFFFFF"
 
         # Sort TAs alphabetically, keeping "Unassigned" last
@@ -1139,14 +1136,16 @@ def build_summary_sheet(wb, course_summaries):
 
         for ta_name in sorted_tas:
             b = ta_buckets[ta_name]
+            learner_count = ta_counts_ci.get(ta_name.strip().lower(), 0)
             total_q = b["within"] + b["outside"] + b["pending"]
             avg_resp = round(sum(b["resp_durs"]) / len(b["resp_durs"]), 2) if b["resp_durs"] else 0
             avg_pend = round(sum(b["pend_durs"]) / len(b["pend_durs"]), 2) if b["pend_durs"] else 0
 
-            grand_queries += total_q
-            grand_within  += b["within"]
-            grand_outside += b["outside"]
-            grand_pending += b["pending"]
+            grand_learners += learner_count
+            grand_queries  += total_q
+            grand_within   += b["within"]
+            grand_outside  += b["outside"]
+            grand_pending  += b["pending"]
 
             out_bg = "FFC7CE" if b["outside"] > 0 else course_bg
             out_fg = "9C0006" if b["outside"] > 0 else "000000"
@@ -1256,6 +1255,7 @@ def main():
             "course_name": course_name,
             "active_learner_count": audit_res["active_learner_count"],
             "mapped_tas": audit_res["mapped_tas"],
+            "ta_learner_counts": audit_res["ta_learner_counts"],
             "canvas_ta_names": audit_res["canvas_ta_names"],
             "flat_rows": flat_rows,
         })
