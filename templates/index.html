@@ -135,6 +135,7 @@
                             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"></path>
                         </svg>
                         <span>Settings</span>
+                        <span id="nav-settings-excluded-badge" class="hidden ml-0.5 px-1.5 py-0.5 text-[9px] font-bold bg-[#EE2C3C]/85 text-white rounded-full leading-none font-mono">0</span>
                     </button>
                 </div>
             </div>
@@ -250,6 +251,17 @@
                                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
                                     d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"></path>
                             </svg>
+                        </button>
+
+                        <!-- Active Excluded Modules Indicator (hidden when none saved) -->
+                        <button type="button" id="audit-excluded-modules-notice"
+                            onclick="openSettingsModal(); setTimeout(() => { const el = document.getElementById('cfg-excluded-modules'); if (el) { el.focus(); el.scrollIntoView({ behavior: 'smooth', block: 'center' }); } }, 100);"
+                            class="hidden w-full -mt-3 px-3.5 py-2 rounded-xl bg-[#EE2C3C]/[0.07] hover:bg-[#EE2C3C]/[0.12] border border-[#EE2C3C]/20 hover:border-[#EE2C3C]/40 flex items-center justify-between text-[11px] text-white/75 hover:text-white transition-all">
+                            <span class="flex items-center gap-2 truncate">
+                                <span class="w-1.5 h-1.5 rounded-full bg-[#EE2C3C] flex-shrink-0"></span>
+                                <span class="truncate">Excluding <strong id="audit-excluded-modules-count" class="text-white font-semibold">0 modules</strong> from report</span>
+                            </span>
+                            <span class="text-[10px] font-semibold text-[#ff8b94] uppercase tracking-wider flex-shrink-0 ml-2">Edit in Settings</span>
                         </button>
 
                         <!-- Live Progress Terminal (Pre-allocated height but invisible to prevent jumping) -->
@@ -2051,18 +2063,23 @@
             }
 
             try {
+                const excluded_modules = getExcludedModules();
                 progText.innerText = '> Connecting to Canvas & syncing TA directory...';
-                const initData = await postJsonWithParse('/api/audit/init', { course_codes });
+                const initData = await postJsonWithParse('/api/audit/init', { course_codes, excluded_modules });
                 const courses = initData.courses || [];
+                const activeExcludedModules = Array.isArray(initData.excluded_modules) ? initData.excluded_modules : excluded_modules;
                 const total = courses.length;
 
                 if (initData.skipped && initData.skipped.length > 0) {
                     progText.innerText = `> Skipped ${initData.skipped.length} non-Business course(s). Auditing ${total} course(s)...`;
+                } else if (activeExcludedModules.length > 0) {
+                    progText.innerText = `> Applying ${activeExcludedModules.length} excluded module/topic rule(s). Auditing ${total} course(s)...`;
                 }
 
                 const auditedCourses = [];
                 const missingCourses = [];
                 const failedCourses = [];
+                let totalExcludedTopics = 0;
 
                 for (let i = 0; i < total; i++) {
                     const sisId = courses[i];
@@ -2072,7 +2089,7 @@
                     let lastErr = null;
                     for (let attempt = 0; attempt < 2; attempt++) {
                         try {
-                            cData = await postJsonWithParse('/api/audit/course', { sis_id: sisId });
+                            cData = await postJsonWithParse('/api/audit/course', { sis_id: sisId, excluded_modules: activeExcludedModules });
                             lastErr = null;
                             break;
                         } catch (err) {
@@ -2092,6 +2109,7 @@
                         missingCourses.push(sisId);
                         continue;
                     }
+                    totalExcludedTopics += (cData.excluded_topic_count || 0);
                     auditedCourses.push(cData);
                 }
 
@@ -2153,6 +2171,7 @@
                 setTimeout(() => window.URL.revokeObjectURL(url), 5000);
 
                 const notes = [];
+                if (totalExcludedTopics > 0) notes.push(`Excluded ${totalExcludedTopics} topic(s)`);
                 if (missingCourses.length) notes.push(`Not found: ${missingCourses.join(', ')}`);
                 if (failedCourses.length) notes.push(`Errors: ${failedCourses.join(', ')}`);
                 const suffix = notes.length ? ` (${notes.join(' | ')})` : '';
@@ -2310,9 +2329,156 @@
         // EMAIL & SIGNATURE SETTINGS + TA EMAIL CONSOLE SCRIPT
         // =========================================================================
         const EMAIL_SETTINGS_KEY = 'edgewood_email_settings';
+        const EXCLUDED_MODULES_KEY = 'edgewood_excluded_modules';
         let currentScanData = null;
         let activeTaIndex = 0;
         let isSendingAll = false;
+
+        function normalizeExclusionText(text) {
+            return String(text || '')
+                .replace(/[\u200b\u200c\u200d\ufeff]/g, '')
+                .replace(/\u00a0/g, ' ')
+                .replace(/[\u2018\u2019]/g, "'")
+                .replace(/[\u201c\u201d]/g, '"')
+                .replace(/[\u2013\u2014]/g, '-')
+                .replace(/\s+/g, ' ')
+                .trim()
+                .toLowerCase();
+        }
+
+        function parseExcludedModules(raw) {
+            if (!raw) return [];
+            const parts = Array.isArray(raw)
+                ? raw.flatMap(item => String(item || '').split(/[,\r\n]+/))
+                : String(raw).split(/[,\r\n]+/);
+            const cleaned = [];
+            const seen = new Set();
+            for (const part of parts) {
+                let display = part
+                    .replace(/[\u200b\u200c\u200d\ufeff]/g, '')
+                    .replace(/\u00a0/g, ' ')
+                    .replace(/\s+/g, ' ')
+                    .trim();
+                if (
+                    display.length >= 2 &&
+                    display[0] === display[display.length - 1] &&
+                    (display[0] === '"' || display[0] === "'") &&
+                    !display.slice(1, -1).includes(display[0])
+                ) {
+                    display = display.slice(1, -1).trim();
+                }
+                if (!display) continue;
+                const norm = normalizeExclusionText(display);
+                if (!norm || seen.has(norm)) continue;
+                seen.add(norm);
+                cleaned.push(display);
+            }
+            return cleaned;
+        }
+
+        function getExcludedModules() {
+            let raw = null;
+            try {
+                raw = localStorage.getItem(EXCLUDED_MODULES_KEY);
+            } catch (e) {}
+            if (!raw) {
+                raw = getCookie(EXCLUDED_MODULES_KEY);
+            }
+            if (!raw) return [];
+            try {
+                const parsed = JSON.parse(raw);
+                if (Array.isArray(parsed)) return parseExcludedModules(parsed);
+            } catch (e) {}
+            return parseExcludedModules(raw);
+        }
+
+        function persistExcludedModules(rawOrList) {
+            const cleaned = parseExcludedModules(rawOrList);
+            const serialized = JSON.stringify(cleaned);
+            try {
+                localStorage.setItem(EXCLUDED_MODULES_KEY, serialized);
+            } catch (e) {}
+            if (cleaned.length === 0) {
+                setCookie(EXCLUDED_MODULES_KEY, '', -1);
+            } else if (encodeURIComponent(serialized).length < 3500) {
+                setCookie(EXCLUDED_MODULES_KEY, serialized, 365);
+            } else {
+                setCookie(EXCLUDED_MODULES_KEY, '', -1);
+            }
+            updateExcludedModulesIndicators(cleaned);
+            return cleaned;
+        }
+
+        function updateExcludedModulesIndicators(list) {
+            const count = list.length;
+            const navBadge = document.getElementById('nav-settings-excluded-badge');
+            if (navBadge) {
+                if (count > 0) {
+                    navBadge.innerText = String(count);
+                    navBadge.classList.remove('hidden');
+                } else {
+                    navBadge.classList.add('hidden');
+                }
+            }
+            const auditNotice = document.getElementById('audit-excluded-modules-notice');
+            const auditCount = document.getElementById('audit-excluded-modules-count');
+            if (auditNotice && auditCount) {
+                if (count > 0) {
+                    auditCount.innerText = `${count} module${count === 1 ? '' : 's'}/topic${count === 1 ? '' : 's'}`;
+                    auditNotice.title = `Excluded: ${list.join(', ')}`;
+                    auditNotice.classList.remove('hidden');
+                } else {
+                    auditNotice.classList.add('hidden');
+                }
+            }
+        }
+
+        function renderExcludedModulesPreview(rawOrList) {
+            const list = parseExcludedModules(rawOrList);
+            const badge = document.getElementById('cfg-excluded-count-badge');
+            if (badge) {
+                badge.innerText = `${list.length} excluded`;
+                badge.className = list.length > 0
+                    ? 'text-[9px] font-bold px-2 py-0.5 rounded-full bg-[#EE2C3C]/15 border border-[#EE2C3C]/30 text-[#ff8b94] font-mono'
+                    : 'text-[9px] font-semibold px-2 py-0.5 rounded-full bg-white/5 border border-white/10 text-white/40 font-mono';
+            }
+            const preview = document.getElementById('cfg-excluded-pills');
+            if (!preview) return;
+            preview.innerHTML = '';
+            if (list.length === 0) {
+                preview.classList.add('hidden');
+                return;
+            }
+            preview.classList.remove('hidden');
+            list.forEach((mod, idx) => {
+                const chip = document.createElement('span');
+                chip.className = 'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#EE2C3C]/10 border border-[#EE2C3C]/25 text-[10px] text-white/85 font-mono max-w-full';
+                const label = document.createElement('span');
+                label.className = 'truncate max-w-[260px]';
+                label.textContent = mod;
+                label.title = mod;
+                const btn = document.createElement('button');
+                btn.type = 'button';
+                btn.className = 'text-white/40 hover:text-white leading-none font-bold flex-shrink-0';
+                btn.textContent = '×';
+                btn.title = `Remove ${mod}`;
+                btn.addEventListener('click', () => {
+                    const next = list.filter((_, i) => i !== idx);
+                    const textarea = document.getElementById('cfg-excluded-modules');
+                    if (textarea) textarea.value = next.join(', ');
+                    renderExcludedModulesPreview(next);
+                });
+                chip.appendChild(label);
+                chip.appendChild(btn);
+                preview.appendChild(chip);
+            });
+        }
+
+        function clearExcludedModulesInput() {
+            const textarea = document.getElementById('cfg-excluded-modules');
+            if (textarea) textarea.value = '';
+            renderExcludedModulesPreview([]);
+        }
 
         function showToast(message, type = 'success') {
             const toast = document.getElementById('settings-toast');
@@ -2402,6 +2568,12 @@
             // Save to persistent cookie (365 days)
             setCookie(EMAIL_SETTINGS_KEY, JSON.stringify(cfg), 365);
 
+            // Save excluded modules independently to prevent cookie overflow
+            const excludedInput = document.getElementById('cfg-excluded-modules');
+            const savedExcluded = persistExcludedModules(excludedInput ? excludedInput.value : '');
+            if (excludedInput) excludedInput.value = savedExcluded.join(', ');
+            renderExcludedModulesPreview(savedExcluded);
+
             const feedback = document.getElementById('cfg-verify-feedback');
             const feedbackMsg = document.getElementById('cfg-verify-msg');
             if (feedback && feedbackMsg) {
@@ -2409,7 +2581,11 @@
                 feedbackMsg.innerText = 'Saved in local browser cookies & storage';
             }
 
-            showToast('Email & signature configuration saved successfully!');
+            showToast(
+                savedExcluded.length > 0
+                    ? `Settings saved! ${savedExcluded.length} module/topic exclusion(s) active.`
+                    : 'Settings saved successfully!'
+            );
             setTimeout(() => {
                 closeSettingsModal();
             }, 600);
@@ -2422,6 +2598,10 @@
 
         function openSettingsModal() {
             loadEmailSettings();
+            const savedExcluded = getExcludedModules();
+            const excludedInput = document.getElementById('cfg-excluded-modules');
+            if (excludedInput) excludedInput.value = savedExcluded.join(', ');
+            renderExcludedModulesPreview(savedExcluded);
             const modal = document.getElementById('modal-settings');
             if (modal) {
                 modal.classList.remove('hidden');
@@ -3608,6 +3788,14 @@ This is an auto-generated email.`;
         function initEmailAndSettingsUI() {
             // Load saved settings
             loadEmailSettings();
+            updateExcludedModulesIndicators(getExcludedModules());
+
+            const excludedInput = document.getElementById('cfg-excluded-modules');
+            if (excludedInput) {
+                excludedInput.addEventListener('input', () => {
+                    renderExcludedModulesPreview(excludedInput.value);
+                });
+            }
 
             // Nav buttons
             const navBtnEmail = document.getElementById('nav-btn-email-tas');
@@ -3696,7 +3884,7 @@ This is an auto-generated email.`;
     <!-- MODAL 1: EMAIL & SIGNATURE SETTINGS (Matching exact screenshot design)    -->
     <!-- ========================================================================= -->
     <div id="modal-settings" class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/85 backdrop-blur-md hidden transition-opacity duration-300">
-        <div class="relative w-full max-w-4xl bg-[#0c0c11] border border-white/10 rounded-2xl shadow-2xl overflow-hidden p-6 md:p-8 animate-in fade-in zoom-in-95 duration-200">
+        <div class="relative w-full max-w-4xl max-h-[92vh] overflow-y-auto custom-scrollbar bg-[#0c0c11] border border-white/10 rounded-2xl shadow-2xl p-6 md:p-8 animate-in fade-in zoom-in-95 duration-200">
             <!-- Modal Header -->
             <div class="flex items-center justify-between pb-5 border-b border-white/[0.08] mb-6">
                 <div class="flex items-center gap-2.5">
@@ -3705,7 +3893,7 @@ This is an auto-generated email.`;
                             <path d="M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z"/>
                         </svg>
                     </div>
-                    <h3 class="text-xs md:text-sm font-bold tracking-wider text-white uppercase">EMAIL & SIGNATURE SETTINGS</h3>
+                    <h3 class="text-xs md:text-sm font-bold tracking-wider text-white uppercase">EMAIL, SIGNATURE & REPORT SETTINGS</h3>
                 </div>
                 <button id="btn-close-settings" class="text-white/40 hover:text-white transition-colors p-1.5 rounded-lg hover:bg-white/5">
                     <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -3807,6 +3995,31 @@ This is an auto-generated email.`;
                                 class="w-full bg-black/40 border border-white/10 rounded-xl px-3 py-2 text-xs text-white placeholder-white/20 focus:outline-none focus:border-[#EE2C3C]/60 focus:ring-1 focus:ring-[#EE2C3C]/30 transition-all font-mono">
                         </div>
                     </div>
+                </div>
+            </div>
+
+            <!-- Full-Width Section: EXCLUDED MODULES (REPORT FILTER) -->
+            <div class="pt-5 mb-6 border-t border-white/[0.08] space-y-3">
+                <div class="flex items-center justify-between gap-2">
+                    <div class="flex items-center gap-2">
+                        <h4 class="text-[10px] font-bold text-white/50 uppercase tracking-widest">EXCLUDED MODULES / TOPICS (REPORT FILTER)</h4>
+                        <span id="cfg-excluded-count-badge" class="text-[9px] font-semibold px-2 py-0.5 rounded-full bg-white/5 border border-white/10 text-white/40 font-mono">0 excluded</span>
+                    </div>
+                    <button type="button" onclick="clearExcludedModulesInput()" class="text-[10px] font-semibold text-white/40 hover:text-white transition-colors">Clear List</button>
+                </div>
+
+                <div>
+                    <label class="block text-[9px] font-semibold text-white/40 uppercase tracking-wider mb-1.5" for="cfg-excluded-modules">PASTE MODULES OR DISCUSSION TOPICS (COMMA-SEPARATED)</label>
+                    <textarea id="cfg-excluded-modules" rows="2"
+                        placeholder="e.g. Module 1: Orientation, General Q&amp;A, Week 0 Discussion"
+                        class="w-full bg-black/40 border border-white/10 rounded-xl px-3 py-2.5 text-xs text-white placeholder-white/20 focus:outline-none focus:border-[#EE2C3C]/60 focus:ring-1 focus:ring-[#EE2C3C]/30 transition-all font-mono resize-y custom-scrollbar"></textarea>
+                </div>
+
+                <div id="cfg-excluded-pills" class="hidden flex flex-wrap gap-1.5 max-h-24 overflow-y-auto custom-scrollbar pr-1"></div>
+
+                <div class="p-2.5 bg-white/[0.03] border border-white/[0.08] rounded-xl text-[10.5px] text-white/60 leading-relaxed flex items-start gap-2">
+                    <span class="text-[#EE2C3C] font-bold text-xs mt-0.5">ℹ</span>
+                    <span>Saved locally in your browser and automatically excluded whenever you generate an Audit Report (Excel tabs, Summary tab &amp; Google Sheet sync). Matches Canvas module names and discussion topic titles (case-insensitive). If a listed module is not found in a course, it is safely ignored. Click <strong>Save Configuration</strong> to apply changes.</span>
                 </div>
             </div>
 

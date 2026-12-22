@@ -83,6 +83,60 @@ def extract_all_replies(replies_list):
     return flat
 
 
+def normalize_exclusion_text(text):
+    """Normalize module/topic text for resilient case-insensitive matching."""
+    if not text:
+        return ""
+    s = str(text)
+    s = re.sub(r'[\u200b\u200c\u200d\ufeff]', '', s)
+    s = s.replace('\u00a0', ' ')
+    s = s.replace('\u2018', "'").replace('\u2019', "'")
+    s = s.replace('\u201c', '"').replace('\u201d', '"')
+    s = s.replace('\u2013', '-').replace('\u2014', '-')
+    return re.sub(r'\s+', ' ', s).strip().lower()
+
+
+def parse_excluded_modules(raw_input):
+    """Parse list or comma/newline-separated module/topic names, trimming & deduplicating."""
+    if not raw_input:
+        return []
+    if isinstance(raw_input, (list, tuple, set)):
+        candidates = []
+        for item in raw_input:
+            if item is None:
+                continue
+            candidates.extend(re.split(r'[,\r\n]+', str(item)))
+    else:
+        candidates = re.split(r'[,\r\n]+', str(raw_input))
+
+    cleaned = []
+    seen = set()
+    for c in candidates:
+        display = re.sub(r'[\u200b\u200c\u200d\ufeff]', '', c).replace('\u00a0', ' ')
+        display = re.sub(r'\s+', ' ', display).strip()
+        if len(display) >= 2 and display[0] == display[-1] and display[0] in ('"', "'") and display[0] not in display[1:-1]:
+            display = display[1:-1].strip()
+        if not display:
+            continue
+        norm = normalize_exclusion_text(display)
+        if not norm or norm in seen:
+            continue
+        seen.add(norm)
+        cleaned.append(display)
+    return cleaned
+
+
+def match_excluded_module(topic_title, module_names, excluded_map):
+    """Return the matched excluded label if topic title or any parent module name matches, else None."""
+    if not excluded_map:
+        return None
+    for candidate in list(module_names or []) + [topic_title]:
+        norm = normalize_exclusion_text(candidate)
+        if norm and norm in excluded_map:
+            return excluded_map[norm]
+    return None
+
+
 # ──────────────────────────────────────────────────────────────────
 #  CANVAS API HELPERS
 # ──────────────────────────────────────────────────────────────────
@@ -410,9 +464,15 @@ def get_cohort_and_course(sis_id, course_name_api):
     return cohort, course_code
 
 
-def collect_course_audit(course_id, sis_id, course_name_api):
+def collect_course_audit(course_id, sis_id, course_name_api, excluded_modules=None):
     """Collect discussion rows, active learner count, and mapped TAs for a single course shell."""
     cohort, course_code = get_cohort_and_course(sis_id, course_name_api)
+
+    excluded_list = parse_excluded_modules(excluded_modules)
+    excluded_map = {normalize_exclusion_text(m): m for m in excluded_list}
+    excluded_topic_count = 0
+    excluded_modules_matched = []
+    excluded_matched_seen = set()
 
     # [PERF] Single paginated API call extracts user_map, staff_ids, active_students, and Canvas TAs
     user_map, staff_ids, active_students, canvas_ta_names = get_course_directory(course_id)
@@ -424,22 +484,42 @@ def collect_course_audit(course_id, sis_id, course_name_api):
 
     print("  Fetching modules...")
     modules = get_course_modules(course_id)
-    topic_module_map = {}
+    topic_modules_map = {}
 
     def fetch_items(m):
         items = get_module_items(course_id, m["id"])
         return m.get("name", "Unknown Module"), items
 
-    with ThreadPoolExecutor(max_workers=5) as executor:
-        futures = [executor.submit(fetch_items, m) for m in modules]
-        for f in as_completed(futures):
-            mod_name, items = f.result()
-            for item in items:
-                if item.get("type") == "Discussion":
-                    topic_module_map[item.get("content_id")] = mod_name
+    if modules:
+        with ThreadPoolExecutor(max_workers=5) as executor:
+            futures = [executor.submit(fetch_items, m) for m in modules]
+            for f in futures:
+                mod_name, items = f.result()
+                for item in items:
+                    if item.get("type") == "Discussion":
+                        cid = item.get("content_id")
+                        if cid is not None:
+                            mod_list = topic_modules_map.setdefault(cid, [])
+                            if mod_name not in mod_list:
+                                mod_list.append(mod_name)
 
     print("  Fetching discussion topics...")
     topics = get_discussion_topics(course_id)
+
+    topics_to_audit = []
+    for topic in topics:
+        tid = topic["id"]
+        t_title = topic.get("title", "Untitled Topic")
+        t_mods = topic_modules_map.get(tid, [])
+        matched_ex = match_excluded_module(t_title, t_mods, excluded_map)
+        if matched_ex:
+            excluded_topic_count += 1
+            if matched_ex not in excluded_matched_seen:
+                excluded_matched_seen.add(matched_ex)
+                excluded_modules_matched.append(matched_ex)
+            print(f"  [i] Excluding module/topic (matched '{matched_ex}'): {t_title}")
+            continue
+        topics_to_audit.append(topic)
 
     # Fetch full topic views (and group sub-topics if applicable) in parallel
     def _fetch_topic_view(topic):
@@ -455,9 +535,9 @@ def collect_course_audit(course_id, sis_id, course_name_api):
         return tid, participants, view
 
     topic_views = {}
-    if topics:
+    if topics_to_audit:
         with ThreadPoolExecutor(max_workers=8) as executor:
-            futures = {executor.submit(_fetch_topic_view, t): t["id"] for t in topics}
+            futures = {executor.submit(_fetch_topic_view, t): t["id"] for t in topics_to_audit}
             for fut in as_completed(futures):
                 tid, participants, view = fut.result()
                 topic_views[tid] = (participants, view)
@@ -466,10 +546,11 @@ def collect_course_audit(course_id, sis_id, course_name_api):
     flat_rows = []
     seen_query_keys = set()
 
-    for topic in topics:
+    for topic in topics_to_audit:
         topic_id = topic["id"]
         topic_title = topic.get("title", "Untitled Topic")
-        topic_module_name = topic_module_map.get(topic_id)
+        topic_mods = topic_modules_map.get(topic_id, [])
+        topic_module_name = topic_mods[0] if topic_mods else None
 
         # Check if topic was created by a student/learner
         topic_author = topic.get("user_name") or (topic.get("author") or {}).get("display_name")
@@ -712,13 +793,15 @@ def collect_course_audit(course_id, sis_id, course_name_api):
         "active_learner_count": active_learner_count,
         "mapped_tas": mapped_tas,
         "ta_learner_counts": ta_learner_counts,
-        "canvas_ta_names": canvas_ta_names
+        "canvas_ta_names": canvas_ta_names,
+        "excluded_topic_count": excluded_topic_count,
+        "excluded_modules_matched": excluded_modules_matched
     }
 
 
-def collect_consolidated_rows(course_id, sis_id, course_name_api):
+def collect_consolidated_rows(course_id, sis_id, course_name_api, excluded_modules=None):
     """Backward-compatible wrapper returning only flat_rows."""
-    return collect_course_audit(course_id, sis_id, course_name_api)["flat_rows"]
+    return collect_course_audit(course_id, sis_id, course_name_api, excluded_modules=excluded_modules)["flat_rows"]
 
 
 

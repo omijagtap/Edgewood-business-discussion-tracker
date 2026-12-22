@@ -133,13 +133,14 @@ def _push_sheet_with_retry(flat_rows, sis_id, course_name):
         return False, str(e)
 
 
-def run_audit(task_id, course_codes_input):
+def run_audit(task_id, course_codes_input, excluded_modules=None):
     global current_task_id
     current_task_id = task_id
     update_task_progress(task_id, "Initializing Canvas API Connection...")
     
     try:
         raw_ids, valid_ids, skipped = _parse_and_filter_sis_ids(course_codes_input)
+        excluded_list = da.parse_excluded_modules(excluded_modules)
 
         if not raw_ids:
             update_task_progress(task_id, "ERROR: No valid SIS IDs found in input.")
@@ -160,6 +161,9 @@ def run_audit(task_id, course_codes_input):
             update_task_progress(task_id, f"Skipping {sk['sis_id']} ({sk['reason']}).")
             time.sleep(0.5)
 
+        if excluded_list:
+            update_task_progress(task_id, f"Applying {len(excluded_list)} excluded module/topic rule(s)...")
+
         for sis_id in valid_ids:
             update_task_progress(task_id, f"Locating Course: {sis_id}...")
             course = da.find_course(sis_id)
@@ -171,8 +175,10 @@ def run_audit(task_id, course_codes_input):
             course_id = course["id"]
             course_name = course.get("name", "Unknown Course")
             
-            audit_res = da.collect_course_audit(course_id, sis_id, course_name)
+            audit_res = da.collect_course_audit(course_id, sis_id, course_name, excluded_modules=excluded_list)
             flat_rows = audit_res["flat_rows"]
+            if audit_res.get("excluded_topic_count"):
+                update_task_progress(task_id, f"Excluded {audit_res['excluded_topic_count']} topic(s) in {sis_id}.")
             has_real_data = any(r.get("Learner Name") not in ("(No student posts yet)", "N/A", "Unknown", "User#None", "") for r in flat_rows)
 
             update_task_progress(task_id, f"Compiling {sis_id} into Excel Structure...")
@@ -250,6 +256,7 @@ def index():
 def start_audit():
     data = request.get_json(silent=True) or {}
     course_codes_input = data.get('course_codes', '')
+    excluded_modules = data.get('excluded_modules', '')
     if not course_codes_input:
         return jsonify({"error": "Please enter at least one course code."}), 400
         
@@ -257,7 +264,7 @@ def start_audit():
     update_task_progress(task_id, "Warming up Audit Engine...")
     
     # Run the scraping in a background thread
-    thread = threading.Thread(target=run_audit, args=(task_id, course_codes_input))
+    thread = threading.Thread(target=run_audit, args=(task_id, course_codes_input, excluded_modules))
     thread.start()
     
     return jsonify({"task_id": task_id})
@@ -310,6 +317,7 @@ def api_audit_init():
     """Stateless step 1: validate Canvas connection, refresh TA directory, parse course list."""
     data = request.get_json(silent=True) or {}
     course_codes_input = (data.get('course_codes') or '').strip()
+    excluded_list = da.parse_excluded_modules(data.get('excluded_modules'))
     if not course_codes_input:
         return jsonify({"ok": False, "error": "Please enter at least one course code."}), 400
 
@@ -330,7 +338,8 @@ def api_audit_init():
     return jsonify({
         "ok": True,
         "courses": valid_ids,
-        "skipped": skipped
+        "skipped": skipped,
+        "excluded_modules": excluded_list
     })
 
 
@@ -341,6 +350,7 @@ def api_audit_course():
     """Stateless step 2: audit a single course shell and sync to Google Sheets (safe within Vercel timeout)."""
     data = request.get_json(silent=True) or {}
     sis_id = (data.get('sis_id') or '').strip()
+    excluded_list = da.parse_excluded_modules(data.get('excluded_modules'))
     if not sis_id:
         return jsonify({"ok": False, "error": "sis_id is required."}), 400
 
@@ -352,7 +362,7 @@ def api_audit_course():
         course_id = course["id"]
         course_name = course.get("name", "Unknown Course")
 
-        audit_res = da.collect_course_audit(course_id, sis_id, course_name)
+        audit_res = da.collect_course_audit(course_id, sis_id, course_name, excluded_modules=excluded_list)
         flat_rows = audit_res["flat_rows"]
         has_real_data = any(
             r.get("Learner Name") not in ("(No student posts yet)", "N/A", "Unknown", "User#None", "")
@@ -378,7 +388,9 @@ def api_audit_course():
             "has_real_data": has_real_data,
             "flat_rows": flat_rows,
             "sheet_synced": sheet_synced,
-            "sheet_error": sheet_error
+            "sheet_error": sheet_error,
+            "excluded_topic_count": audit_res.get("excluded_topic_count", 0),
+            "excluded_modules_matched": audit_res.get("excluded_modules_matched", [])
         })
     except Exception as e:
         original_print(f"Error auditing course {sis_id}: {e}")
